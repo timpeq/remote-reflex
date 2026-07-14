@@ -1,0 +1,49 @@
+graph TD
+    subgraph Arduino Pro Micro
+        REMOTE[Pin 10 / Digital]
+        VCC[5V]
+        GND[GND]
+        A0[Pin A0 / Analog]
+        ENC_A[Pin 2 / Int0]
+        ENC_B[Pin 3 / Int1]
+        ENC_BTN[Pin 4 / Digital]
+    end
+
+    subgraph External Circuit
+        R_PULLUP[2.2kΩ to 4.7kΩ Resistor]
+    end
+
+    subgraph EC11 Rotary Encoder
+        RE_A[Pin A]
+        RE_B[Pin B]
+        RE_C[Pin C / GND]
+        RE_SW1[Switch 1]
+        RE_SW2[Switch 2 / GND]
+    end
+
+    subgraph 2008 Grand Prix
+        SWC_SIG[Steering Wheel Signal Wire]
+        SWC_GND[Steering Wheel Ground Wire]
+    end
+
+    subgraph Kenwood Radio
+        KEN_REMOTE[Light Blue/Yellow Remote Wire]
+        KGND[Radio Ground]
+    end
+
+    %% Remote Connection
+    REMOTE -->|Open-Drain NEC Signal| KEN_REMOTE
+    KGND -.-|Shared Ground| GND
+
+    %% Steering Wheel Connections
+    VCC -->|Pull-up| R_PULLUP
+    R_PULLUP -->|Voltage Divider| A0
+    SWC_SIG -->|Signal In| A0
+    SWC_GND -->|Ground Return| GND
+
+    %% Rotary Encoder Connections
+    RE_A -->|Phase A| ENC_A
+    RE_B -->|Phase B| ENC_B
+    RE_C -->|Ground| GND
+    RE_SW1 -->|Button| ENC_BTN
+    RE_SW2 -->|Ground| GND

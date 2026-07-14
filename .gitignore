@@ -1,0 +1,26 @@
+# Arduino & Build artifacts
+build/
+.arduino15/
+Arduino/
+
+# Generated Diagrams
+#wiring_diagram.svg
+
+# Nix
+result
+result-*
+
+# IDEs / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db

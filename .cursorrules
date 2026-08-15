@@ -1,0 +1,12 @@
+# AI Assistant Instructions for Remote Reflex
+
+This project uses a Nix-based reproducible development environment. Please adhere to the following rules when interacting with this repository:
+
+1. **Build Environment:** This is a Nix project. The host system may not have the required development tools (like `make`, `arduino-cli`, etc.) installed globally.
+2. **Executing Commands:** 
+   - DO NOT run build commands natively on the host. 
+   - ALWAYS use `nix develop -c <command>` to execute commands within the Nix environment.
+   - For example, to run `make build`, use: `nix develop -c make build`
+   - To run `make upload`, use: `nix develop -c make upload`
+3. **Makefile:** A `Makefile` is provided in the root directory. Rely on it for common tasks (`setup`, `build`, `upload`, `clean`, `monitor`, `diagrams`).
+4. **Hardware Specifics:** This project compiles for an Arduino Pro Micro (`arduino:avr:micro`). Ensure any C++ code additions respect the memory and feature constraints of the ATmega32U4.

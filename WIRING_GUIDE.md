@@ -7,11 +7,17 @@ The ATmega32U4's internal pull-up resistor is quite weak (between 20kΩ and 50k�
 **Recommendation:**
 Connect a **2.2kΩ or 4.7kΩ resistor** between `5V` and the `A0` pin. Then, connect your steering wheel signal wire directly to `A0`, and the steering wheel ground wire to the Arduino `GND`. 
 
-## 2. MCP4151 Digital Potentiometer
+## 2. Kenwood Wired Remote (NEC Protocol)
 
-The MCP4151 is an 8-pin IC. Because it only has 8 pins, the SPI Data In (SDI) and Data Out (SDO) are multiplexed onto a single pin. Since we are only *writing* to the digital potentiometer (and never reading its state back), we only need to connect it to the Arduino's `MOSI` pin.
+Kenwood receivers use a single "Remote" wire (usually Light Blue with a Yellow stripe). They expect to receive an **unmodulated NEC IR signal** on this wire. The radio internally pulls this wire HIGH to around 5V.
 
-Kenwood receivers use a single "Remote" wire (usually Blue with a Yellow stripe). They measure the resistance between this wire and Ground to determine which button was pressed. Therefore, we wire the digital potentiometer as a **rheostat** (variable resistor) by tying the wiper to the Kenwood wire and Terminal A to Ground.
+To transmit commands, the Arduino must pull this wire LOW to create the pulses (acting as an open-drain/open-collector output). 
+
+**Warning:** Do **not** actively drive the remote wire HIGH with the Arduino (using `digitalWrite(HIGH)` as an OUTPUT), as you could damage the radio or the microcontroller. The code provided correctly handles this by switching the pin between `OUTPUT LOW` (for pulses) and `INPUT` (to float high).
+
+**Wiring:**
+- Connect the Kenwood **Light Blue/Yellow** wire directly to Arduino **Pin 9**.
+- Connect the Kenwood **Radio Ground** to Arduino **GND**.
 
 ## 3. EC11 Rotary Encoder
 
@@ -28,19 +34,3 @@ The EC11 Rotary Encoder provides additional input for volume or menu control. It
 
 ![Wiring Schematic](./wiring_diagram.svg)
 *(Diagram generated from `wiring_diagram.mmd` during build)*
-
-### Pin Breakdown:
-- **Pin 1 (CS):** Connect to Arduino Pin `10`.
-- **Pin 2 (SCK):** Connect to Arduino Pin `15`.
-- **Pin 3 (SDI/SDO):** Connect to Arduino Pin `16`.
-- **Pin 4 (VSS):** Connect to Arduino `GND`.
-- **Pin 5 (P0A):** Connect to Arduino `GND`.
-- **Pin 6 (P0W):** Connect to the Kenwood remote wire (Blue/Yellow).
-- **Pin 7 (P0B):** Connect this directly to Pin 6 (P0W) to prevent the unused terminal from floating, or just leave it disconnected.
-- **Pin 8 (VDD):** Connect to Arduino `5V`.
-
-### Analog Input Breakdown:
-- **Pull-up Resistor:** One leg goes to `5V`, the other leg goes to `A0`.
-- **Steering Wheel Signal:** Connect to `A0`.
-- **Steering Wheel Ground:** Connect to Arduino `GND`.
-*(This forms a standard voltage divider where the steering wheel buttons pull the 5V signal toward ground).*

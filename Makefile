@@ -10,7 +10,7 @@ all: build diagrams
 
 diagrams:
 	@echo "Generating diagrams..."
-	mmdc -i wiring_diagram.mmd -o wiring_diagram.svg -b transparent
+	mmdc -i wiring_diagram.mmd -o wiring_diagram.svg -b white -t default -p puppeteer-config.json
 
 setup:
 	@echo "Setting up Arduino CLI..."

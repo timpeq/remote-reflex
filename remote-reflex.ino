@@ -1,48 +1,62 @@
 #include <EEPROM.h>
 #include <Encoder.h>
+#include <SPI.h>
 
 /*
- * Universal Steering Wheel Control Bridge (NEC Protocol Version)
+ * Universal Steering Wheel Control Bridge V2
  * 
  * Hardware:
  * - Arduino Pro Micro (ATmega32U4)
  * - EC11 Rotary Encoder (Pins 2, 3 for quadrature, Pin 4 for button)
- * - Steering Wheel Controls Analog Input (Pin A0)
- * - Kenwood Wired Remote Output (Pin 10) - Open Drain
- * 
- * Target: Kenwood Receiver via Light Blue/Yellow wire
+ * - Steering Wheel Controls Analog Input (Pin A1)
+ * - Kenwood Wired Remote Output (Pin 9) - Open Drain
+ * - Pioneer/Sony Digipot CS (Pin 10), plus SCK/MOSI/MISO
  */
 
-#define EEPROM_MAGIC 0xCAFE
+#define EEPROM_MAGIC 0xC0F4
 #define EEPROM_OFFSET 0
 
 // Hardware Pins
-#define PIN_REMOTE 10
+#define PIN_REMOTE 9
+#define PIN_DIGIPOT_CS 10
 #define PIN_ENCODER_A 2
 #define PIN_ENCODER_B 3
 #define PIN_ENCODER_BTN 4
-#define PIN_ANALOG A0
+#define PIN_ANALOG A1
 
 #define KENWOOD_ADDR 0xB9
 
-// Common Kenwood Codes for Reference:
-// Vol+: 0x14, Vol-: 0x15, Mute: 0x16, SRC: 0x13, Track+: 0x0B, Track-: 0x0A
+enum OutputMode {
+    MODE_KENWOOD_NEC = 0,
+    MODE_PIONEER_DIGIPOT = 1
+};
 
-// Data Structures
-struct AnalogButton {
-    int minADC;
-    int maxADC;
-    uint8_t kenwoodCode;
+struct ActionCommand {
+    uint32_t payload; // Generic payload: NEC Hex or Digipot Ohms
     bool repeatable;
 };
 
+struct AnalogButton {
+    int minADC;
+    int maxADC;
+    ActionCommand action;
+    bool active;
+};
+
 struct RotaryAction {
-    uint8_t kenwoodCode;
-    bool repeatable;
+    ActionCommand action;
 };
 
 struct Config {
     uint16_t magic_byte;
+    uint8_t verbosity; // 0=Quiet, 1=Actions, 2=Debug
+    uint8_t outputMode;
+    
+    // Hardware params for human-input calculations
+    uint16_t pullupResistorOhms;
+    uint32_t digipotMaxOhms;
+    uint16_t digipotWiperOhms;
+    
     AnalogButton analog[8];
     RotaryAction rotary[3]; // 0: CW, 1: CCW, 2: BTN
 };
@@ -61,12 +75,25 @@ int debouncedAnalogMatch = -1;
 unsigned long lastAnalogDebounceTime = 0;
 
 unsigned long lastRepeatTime = 0;
-uint8_t currentRepeatCode = 0;
+uint32_t currentRepeatPayload = 0;
 bool outputIsActive = false;
 bool testMode = false;
 int pendingRotaryPulses = 0;
+bool lastCommandWasFull = true;
 
-// --- Kenwood NEC Protocol ---
+// --- Math Helpers ---
+
+uint32_t adcToOhms(int adc) {
+    if (adc >= 1023) return 999999; 
+    if (adc <= 0) return 0;
+    return ((uint32_t)adc * config.pullupResistorOhms) / (1023 - adc);
+}
+
+int ohmsToAdc(uint32_t ohms) {
+    return (int)((1023UL * ohms) / (config.pullupResistorOhms + ohms));
+}
+
+// --- Hardware Drivers ---
 
 void mark(int time) {
     pinMode(PIN_REMOTE, OUTPUT);
@@ -75,7 +102,7 @@ void mark(int time) {
 }
 
 void space(int time) {
-    pinMode(PIN_REMOTE, INPUT); // Float high
+    pinMode(PIN_REMOTE, INPUT);
     delayMicroseconds(time);
 }
 
@@ -86,25 +113,17 @@ void sendKenwoodCommand(uint8_t command) {
     data |= ((uint32_t)command) << 16;
     data |= ((uint32_t)(~command & 0xFF)) << 24;
 
-    // Leader code
     mark(9000);
     space(4500);
-    
-    // 32 bits of data
     for (int i = 0; i < 32; i++) {
         if (data & (1UL << i)) {
-            // Bit 1
-            mark(560);
-            space(1690);
+            mark(560); space(1690);
         } else {
-            // Bit 0
-            mark(560);
-            space(560);
+            mark(560); space(560);
         }
     }
-    // Stop bit
     mark(560);
-    space(0); // Return to idle (floating)
+    space(0);
 }
 
 void sendKenwoodRepeat() {
@@ -114,174 +133,202 @@ void sendKenwoodRepeat() {
     space(0);
 }
 
-void triggerOutput(uint8_t code, bool repeatable, bool isPhysicalHold, const String& sourceName) {
+void setDigipot(uint32_t targetOhms) {
+    int wiper = 0;
+    if (targetOhms > config.digipotWiperOhms) {
+        wiper = ((targetOhms - config.digipotWiperOhms) * 256UL) / config.digipotMaxOhms;
+    }
+    if (wiper > 255) wiper = 255;
+    if (wiper < 0) wiper = 0;
+    
+    digitalWrite(PIN_DIGIPOT_CS, LOW);
+    SPI.transfer(0x00);
+    SPI.transfer(wiper & 0xFF);
+    digitalWrite(PIN_DIGIPOT_CS, HIGH);
+}
+
+void releaseDigipot() {
+    digitalWrite(PIN_DIGIPOT_CS, LOW);
+    SPI.transfer(0x00);
+    SPI.transfer(255); // Max resistance (Open)
+    digitalWrite(PIN_DIGIPOT_CS, HIGH);
+}
+
+// --- Output Abstraction ---
+
+void sendFullCommand(uint32_t payload) {
+    if (config.outputMode == MODE_KENWOOD_NEC) {
+        sendKenwoodCommand((uint8_t)payload);
+    } else if (config.outputMode == MODE_PIONEER_DIGIPOT) {
+        setDigipot(payload);
+        delay(60); // Hold for 60ms so radio reads it
+    }
+}
+
+void sendRepeatCommand(uint32_t payload) {
+    if (config.outputMode == MODE_KENWOOD_NEC) {
+        sendKenwoodRepeat();
+    } else if (config.outputMode == MODE_PIONEER_DIGIPOT) {
+        // For Pioneer, a "repeat pulse" for a rotary encoder MUST be a distinct press.
+        releaseDigipot();
+        delay(20);
+        setDigipot(payload);
+        delay(60);
+    }
+}
+
+void releaseOutput() {
+    if (config.outputMode == MODE_PIONEER_DIGIPOT) {
+        releaseDigipot();
+    }
+}
+
+// --- Core Logic ---
+
+void triggerOutput(uint32_t payload, bool repeatable, bool isPhysicalHold, const String& sourceName) {
     unsigned long now = millis();
     
-    if (testMode) {
-        if (!outputIsActive) {
-            Serial.print("TEST: [");
-            Serial.print(sourceName);
-            Serial.print("] -> Code: 0x");
-            Serial.println(code, HEX);
+    if (config.verbosity >= 1 && (!outputIsActive || currentRepeatPayload != payload)) {
+        Serial.print("["); Serial.print(sourceName); Serial.print("] Action -> ");
+        if (config.outputMode == MODE_KENWOOD_NEC) {
+            Serial.print("NEC 0x"); Serial.println(payload, HEX);
+        } else {
+            Serial.print("Pioneer "); Serial.print(payload); Serial.println(" Ohms");
         }
-        // In test mode we simulate the delay but don't actually bitbang to keep serial clean
-        if (!outputIsActive) {
+    }
+    
+    if (testMode) {
+        if (!outputIsActive || currentRepeatPayload != payload) {
             outputIsActive = true;
+            currentRepeatPayload = payload;
             lastRepeatTime = now;
-        } else if (repeatable && isPhysicalHold && (now - lastRepeatTime > 108)) {
+            lastCommandWasFull = true;
+        } else if (repeatable && isPhysicalHold && (now - lastRepeatTime >= 108)) {
+            if (config.verbosity >= 2) Serial.println("TEST -> (REPEAT)");
             lastRepeatTime = now;
+            lastCommandWasFull = false;
         }
         return;
     }
     
-    TXLED1;
-    RXLED1;
+    TXLED1; RXLED1;
     
-    if (!outputIsActive) {
-        // First press, send full command
-        sendKenwoodCommand(code);
+    if (!outputIsActive || currentRepeatPayload != payload) {
+        while (millis() - lastRepeatTime < 110) delay(1);
+        lastRepeatTime = millis();
+        sendFullCommand(payload);
         outputIsActive = true;
-        currentRepeatCode = code;
-        lastRepeatTime = now;
+        currentRepeatPayload = payload;
+        lastCommandWasFull = true;
     } else if (repeatable && isPhysicalHold) {
-        // Already active, check if it's time for a repeat pulse (108ms interval for NEC)
-        if (now - lastRepeatTime >= 108) {
-            sendKenwoodRepeat();
-            lastRepeatTime = now;
+        unsigned long requiredGap = lastCommandWasFull ? 108 : 108;
+        if (now - lastRepeatTime >= requiredGap) {
+            lastRepeatTime = millis();
+            if (config.outputMode == MODE_KENWOOD_NEC) {
+                sendKenwoodRepeat(); // physical hold NEC just uses repeat codes
+            } else {
+                // physical hold Digipot: do nothing! The resistance stays locked by hardware.
+            }
+            lastCommandWasFull = false;
         }
     }
     
-    TXLED0;
-    RXLED0;
+    TXLED0; RXLED0;
 }
 
-// --- Configuration Setup ---
+// --- Configuration ---
 
-void initDefaultConfig() {
+void loadPreset(String car, String radio) {
+    for (int i=0; i<8; i++) config.analog[i].active = false;
+    
+    if (car == "gm") {
+        config.pullupResistorOhms = 2700;
+        config.digipotMaxOhms = 100000;
+        config.digipotWiperOhms = 75;
+        
+        struct GMButton { int id; uint16_t ohms; uint16_t tol; bool rep; uint32_t kenwood; uint32_t pioneer; };
+        GMButton gm[] = {
+            {0, 1400,  150,  true,  0x14, 16000}, // Vol Up
+            {1, 1770,  200,  true,  0x15, 24000}, // Vol Down
+            {4, 2190,  200,  false, 0x0E, 8000},  // Play/Pause
+            {7, 2740,  250,  false, 0x16, 3500},  // Mute
+            {3, 3580,  300,  true,  0x0A, 11000}, // Prev
+            {2, 5000,  400,  true,  0x0B, 8000},  // Next
+            {5, 7800,  600,  false, 0x13, 1200},  // Source
+            {6, 16500, 1500, false, 0x0C, 1200}   // Preset
+        };
+        
+        for (int i=0; i<8; i++) {
+            config.analog[gm[i].id].active = true;
+            config.analog[gm[i].id].minADC = ohmsToAdc(gm[i].ohms - gm[i].tol);
+            config.analog[gm[i].id].maxADC = ohmsToAdc(gm[i].ohms + gm[i].tol);
+            config.analog[gm[i].id].action.repeatable = gm[i].rep;
+            
+            if (radio == "kenwood") config.analog[gm[i].id].action.payload = gm[i].kenwood;
+            else if (radio == "pioneer") config.analog[gm[i].id].action.payload = gm[i].pioneer;
+        }
+        
+        config.rotary[0].action.repeatable = true;
+        config.rotary[1].action.repeatable = true;
+        config.rotary[2].action.repeatable = false;
+        
+        if (radio == "kenwood") {
+            config.outputMode = MODE_KENWOOD_NEC;
+            config.rotary[0].action.payload = 0x14;
+            config.rotary[1].action.payload = 0x15;
+            config.rotary[2].action.payload = 0x16;
+        } else if (radio == "pioneer") {
+            config.outputMode = MODE_PIONEER_DIGIPOT;
+            config.rotary[0].action.payload = 16000;
+            config.rotary[1].action.payload = 24000;
+            config.rotary[2].action.payload = 3500;
+        }
+    }
+    
+    config.verbosity = 1;
     config.magic_byte = EEPROM_MAGIC;
-    
-    // Default Analog config for 2004-2008 GM/Pontiac vehicles (8 buttons)
-    // Assumes a 2.7k ohm pull-up resistor to 5V.
-    // Windows are spaced out, but might need fine tuning with the 'read' and 'set' commands.
-    
-    config.analog[0] = {20, 70, 0x14, true};    // Vol Up
-    config.analog[1] = {80, 130, 0x15, true};   // Vol Down
-    config.analog[2] = {180, 240, 0x0B, true};  // Skip Up / Next
-    config.analog[3] = {280, 350, 0x0A, true};  // Skip Down / Prev
-    config.analog[4] = {400, 480, 0x0E, false}; // Play/Pause
-    config.analog[5] = {500, 580, 0x13, false}; // Band/Source
-    config.analog[6] = {620, 700, 0x0C, false}; // Preset (Mapped to Folder/Tuner Down)
-    config.analog[7] = {740, 840, 0x16, false}; // Mute
-    
-    // Default Rotary config
-    config.rotary[0] = {0x14, true};   // CW: Vol Up
-    config.rotary[1] = {0x15, true};   // CCW: Vol Down
-    config.rotary[2] = {0x16, false};  // BTN: Mute
-    
     EEPROM.put(EEPROM_OFFSET, config);
+    Serial.println("Preset loaded and saved! Output Mode: " + radio);
 }
 
 void loadConfig() {
     EEPROM.get(EEPROM_OFFSET, config);
     if (config.magic_byte != EEPROM_MAGIC) {
-        Serial.println("First run detected. Initializing default config...");
-        initDefaultConfig();
+        Serial.println("First run detected. Initializing GM/Kenwood preset...");
+        loadPreset("gm", "kenwood");
     }
 }
 
 void printConfig() {
     Serial.println("--- Current Configuration ---");
+    Serial.print("Output Mode: "); Serial.println(config.outputMode == MODE_KENWOOD_NEC ? "Kenwood (NEC)" : "Pioneer/Sony (Digipot)");
+    Serial.print("Verbosity: "); Serial.println(config.verbosity);
+    Serial.print("Pullup Resistor: "); Serial.print(config.pullupResistorOhms); Serial.println(" Ohms");
+    Serial.print("Digipot Max: "); Serial.print(config.digipotMaxOhms); Serial.println(" Ohms");
+    
     for (int i=0; i<8; i++) {
+        if (!config.analog[i].active) continue;
+        uint32_t minOhms = adcToOhms(config.analog[i].minADC);
+        uint32_t maxOhms = adcToOhms(config.analog[i].maxADC);
+        uint32_t targetOhms = (minOhms + maxOhms) / 2;
+        
         Serial.print("Analog "); Serial.print(i);
-        Serial.print(": Min="); Serial.print(config.analog[i].minADC);
-        Serial.print(" Max="); Serial.print(config.analog[i].maxADC);
-        Serial.print(" Code=0x"); Serial.print(config.analog[i].kenwoodCode, HEX);
-        Serial.print(" Rep="); Serial.println(config.analog[i].repeatable ? "Yes" : "No");
+        Serial.print(": ~"); Serial.print(targetOhms); Serial.print(" Ohms (");
+        Serial.print(minOhms); Serial.print("-"); Serial.print(maxOhms);
+        Serial.print(") ADC["); Serial.print(config.analog[i].minADC); Serial.print("-"); Serial.print(config.analog[i].maxADC);
+        Serial.print("] Payload="); 
+        if (config.outputMode == MODE_KENWOOD_NEC) { Serial.print("0x"); Serial.print(config.analog[i].action.payload, HEX); }
+        else Serial.print(config.analog[i].action.payload);
+        Serial.print(" Rep="); Serial.println(config.analog[i].action.repeatable ? "Yes" : "No");
     }
     const char* rotNames[] = {"CW", "CCW", "BTN"};
     for (int i=0; i<3; i++) {
         Serial.print("Rotary "); Serial.print(rotNames[i]);
-        Serial.print(": Code=0x"); Serial.print(config.rotary[i].kenwoodCode, HEX);
-        Serial.print(" Rep="); Serial.println(config.rotary[i].repeatable ? "Yes" : "No");
+        Serial.print(": Payload="); 
+        if (config.outputMode == MODE_KENWOOD_NEC) { Serial.print("0x"); Serial.print(config.rotary[i].action.payload, HEX); }
+        else Serial.print(config.rotary[i].action.payload);
+        Serial.print(" Rep="); Serial.println(config.rotary[i].action.repeatable ? "Yes" : "No");
     }
-}
-
-// --- Input Handling ---
-
-void handleAnalog() {
-    int adc = analogRead(PIN_ANALOG);
-    int currentMatch = -1;
-    
-    for (int i=0; i<8; i++) {
-        if (config.analog[i].minADC <= config.analog[i].maxADC) {
-            if (adc >= config.analog[i].minADC && adc <= config.analog[i].maxADC) {
-                currentMatch = i;
-                break;
-            }
-        }
-    }
-    
-    if (currentMatch != lastAnalogMatch) {
-        lastAnalogDebounceTime = millis();
-    }
-    
-    if ((millis() - lastAnalogDebounceTime) > 50) {
-        if (currentMatch != debouncedAnalogMatch) {
-            // Button state changed
-            debouncedAnalogMatch = currentMatch;
-            
-            if (debouncedAnalogMatch != -1) {
-                // New button pressed
-                triggerOutput(config.analog[debouncedAnalogMatch].kenwoodCode, 
-                              config.analog[debouncedAnalogMatch].repeatable, true, 
-                              "Analog " + String(debouncedAnalogMatch));
-            } else {
-                // Button released
-                outputIsActive = false;
-            }
-        } else if (debouncedAnalogMatch != -1) {
-            // Button is being held
-            if (config.analog[debouncedAnalogMatch].repeatable) {
-                triggerOutput(config.analog[debouncedAnalogMatch].kenwoodCode, true, true, 
-                              "Analog " + String(debouncedAnalogMatch));
-            }
-        }
-    }
-    lastAnalogMatch = currentMatch;
-}
-
-void handleRotary() {
-    long newPos = myEnc.read();
-    
-    int delta = (newPos - oldPosition) / 4;
-    if (delta != 0) { 
-        pendingRotaryPulses += delta;
-        oldPosition += delta * 4;
-    }
-    
-    bool btnState = digitalRead(PIN_ENCODER_BTN);
-    if (btnState != lastEncoderBtnState) {
-        encoderBtnDebounceTime = millis();
-    }
-    
-    if ((millis() - encoderBtnDebounceTime) > 50) {
-        if (btnState != encoderBtnActive) {
-            encoderBtnActive = btnState;
-            if (encoderBtnActive == LOW) {
-                triggerOutput(config.rotary[2].kenwoodCode, config.rotary[2].repeatable, true, "Rotary BTN");
-            } else {
-                // If it was the only thing pressed, release
-                if (debouncedAnalogMatch == -1) {
-                    outputIsActive = false;
-                }
-            }
-        } else if (encoderBtnActive == LOW) {
-            if (config.rotary[2].repeatable) {
-                triggerOutput(config.rotary[2].kenwoodCode, true, true, "Rotary BTN");
-            }
-        }
-    }
-    lastEncoderBtnState = btnState;
 }
 
 void handleSerialUI() {
@@ -291,91 +338,177 @@ void handleSerialUI() {
         if (cmd == "help") {
             Serial.println("Commands:");
             Serial.println("  show       - Show current config");
-            Serial.println("  read       - Print ADC values for 5 seconds");
-            Serial.println("  test       - Toggle Test Mode (prints commands instead of sending)");
-            Serial.println("  set a <id> <min> <max> <code_hex> <rep> - Set analog config (e.g., set a 0 100 200 14 1)");
-            Serial.println("  set r <id> <code_hex> <rep>             - Set rotary config (id 0=CW, 1=CCW, 2=BTN)");
-            Serial.println("  save       - Save current config to EEPROM");
-            Serial.println("  reset      - Factory reset to GM defaults (requires saving after)");
+            Serial.println("  read       - Print ADC and Ohms values for 5 seconds");
+            Serial.println("  test       - Toggle Test Mode");
+            Serial.println("  preset <car> <radio> - Load a preset (e.g., 'preset gm kenwood' or 'preset gm pioneer')");
+            Serial.println("  set a_ohms <id> <target_ohms> <tol_ohms> <payload> <rep> - Set analog config using Ohms");
+            Serial.println("  set a_adc <id> <minADC> <maxADC> <payload> <rep> - Set analog config using ADC directly");
+            Serial.println("  set r <id> <payload> <rep> - Set rotary config (id 0=CW, 1=CCW, 2=BTN)");
+            Serial.println("  set pullup <ohms> - Set hardware pull-up resistor value");
+            Serial.println("  set v <0-2> - Set verbosity (0=Quiet, 1=Actions, 2=Debug)");
+            Serial.println("  save       - Save config to EEPROM");
         } else if (cmd == "show") {
             printConfig();
         } else if (cmd == "read") {
             Serial.println("Reading ADC for 5 seconds...");
             unsigned long start = millis();
             while (millis() - start < 5000) {
-                Serial.println(analogRead(PIN_ANALOG));
+                int adc = analogRead(PIN_ANALOG);
+                Serial.print("ADC: "); Serial.print(adc);
+                Serial.print(" -> "); Serial.print(adcToOhms(adc)); Serial.println(" Ohms");
                 delay(100);
             }
             Serial.println("Done.");
         } else if (cmd == "test") {
             testMode = !testMode;
-            Serial.print("Test Mode is now: ");
-            Serial.println(testMode ? "ON" : "OFF");
-        } else if (cmd.startsWith("set a ")) {
-            int id, minV, maxV, rep;
-            unsigned int codeHex;
-            if (sscanf(cmd.c_str(), "set a %d %d %d %x %d", &id, &minV, &maxV, &codeHex, &rep) == 5) {
-                if (id >= 0 && id < 8) {
-                    config.analog[id].minADC = minV;
-                    config.analog[id].maxADC = maxV;
-                    config.analog[id].kenwoodCode = (uint8_t)codeHex;
-                    config.analog[id].repeatable = (rep > 0);
-                    Serial.println("Analog config updated. Run 'save' to commit.");
-                } else {
-                    Serial.println("Invalid ID (must be 0-7)");
-                }
+            Serial.print("Test Mode is now: "); Serial.println(testMode ? "ON" : "OFF");
+        } else if (cmd.startsWith("set v ")) {
+            config.verbosity = cmd.substring(6).toInt();
+            Serial.println("Verbosity updated.");
+        } else if (cmd.startsWith("set pullup ")) {
+            config.pullupResistorOhms = cmd.substring(11).toInt();
+            Serial.println("Pullup updated.");
+        } else if (cmd.startsWith("preset ")) {
+            int spaceIndex = cmd.indexOf(' ', 7);
+            if (spaceIndex != -1) {
+                String car = cmd.substring(7, spaceIndex);
+                String radio = cmd.substring(spaceIndex + 1);
+                loadPreset(car, radio);
             } else {
-                Serial.println("Parse error. Usage: set a <id> <min> <max> <code_hex> <rep>");
+                Serial.println("Usage: preset <car> <radio>");
+            }
+        } else if (cmd.startsWith("set a_ohms ")) {
+            int id, targetO, tolO, rep;
+            char payloadStr[16];
+            if (sscanf(cmd.c_str(), "set a_ohms %d %d %d %15s %d", &id, &targetO, &tolO, payloadStr, &rep) == 5) {
+                if (id >= 0 && id < 8) {
+                    config.analog[id].active = true;
+                    config.analog[id].minADC = ohmsToAdc(targetO - tolO);
+                    config.analog[id].maxADC = ohmsToAdc(targetO + tolO);
+                    config.analog[id].action.payload = strtoul(payloadStr, NULL, 0);
+                    config.analog[id].action.repeatable = (rep > 0);
+                    Serial.println("Analog Ohms config updated.");
+                }
+            }
+        } else if (cmd.startsWith("set a_adc ")) {
+            int id, minA, maxA, rep;
+            char payloadStr[16];
+            if (sscanf(cmd.c_str(), "set a_adc %d %d %d %15s %d", &id, &minA, &maxA, payloadStr, &rep) == 5) {
+                if (id >= 0 && id < 8) {
+                    config.analog[id].active = true;
+                    config.analog[id].minADC = minA;
+                    config.analog[id].maxADC = maxA;
+                    config.analog[id].action.payload = strtoul(payloadStr, NULL, 0);
+                    config.analog[id].action.repeatable = (rep > 0);
+                    Serial.println("Analog ADC config updated.");
+                }
             }
         } else if (cmd.startsWith("set r ")) {
             int id, rep;
-            unsigned int codeHex;
-            if (sscanf(cmd.c_str(), "set r %d %x %d", &id, &codeHex, &rep) == 3) {
+            char payloadStr[16];
+            if (sscanf(cmd.c_str(), "set r %d %15s %d", &id, payloadStr, &rep) == 3) {
                 if (id >= 0 && id < 3) {
-                    config.rotary[id].kenwoodCode = (uint8_t)codeHex;
-                    config.rotary[id].repeatable = (rep > 0);
-                    Serial.println("Rotary config updated. Run 'save' to commit.");
-                } else {
-                    Serial.println("Invalid ID (must be 0-2)");
+                    config.rotary[id].action.payload = strtoul(payloadStr, NULL, 0);
+                    config.rotary[id].action.repeatable = (rep > 0);
+                    Serial.println("Rotary config updated.");
                 }
-            } else {
-                Serial.println("Parse error. Usage: set r <id> <code_hex> <rep>");
             }
         } else if (cmd == "save") {
             EEPROM.put(EEPROM_OFFSET, config);
             Serial.println("Config saved to EEPROM.");
-        } else if (cmd == "reset") {
-            initDefaultConfig();
-            Serial.println("Config reset to GM defaults! Run 'save' to commit to EEPROM.");
         } else if (cmd.length() > 0) {
             Serial.println("Unknown command. Type 'help'.");
         }
     }
 }
 
-// --- Main Arduino Loop ---
+void handleAnalog() {
+    int adc = analogRead(PIN_ANALOG);
+    int currentMatch = -1;
+    
+    for (int i=0; i<8; i++) {
+        if (config.analog[i].active && adc >= config.analog[i].minADC && adc <= config.analog[i].maxADC) {
+            currentMatch = i;
+            break;
+        }
+    }
+    
+    if (currentMatch != lastAnalogMatch) lastAnalogDebounceTime = millis();
+    
+    if ((millis() - lastAnalogDebounceTime) > 50) {
+        if (currentMatch != debouncedAnalogMatch) {
+            debouncedAnalogMatch = currentMatch;
+            if (debouncedAnalogMatch != -1) {
+                triggerOutput(config.analog[debouncedAnalogMatch].action.payload, 
+                              config.analog[debouncedAnalogMatch].action.repeatable, true, 
+                              "Analog " + String(debouncedAnalogMatch));
+            } else {
+                if (outputIsActive) {
+                    outputIsActive = false;
+                    releaseOutput();
+                    if (config.verbosity >= 2) Serial.println("[System] Released");
+                }
+            }
+        } else if (debouncedAnalogMatch != -1) {
+            if (config.analog[debouncedAnalogMatch].action.repeatable) {
+                triggerOutput(config.analog[debouncedAnalogMatch].action.payload, true, true, 
+                              "Analog " + String(debouncedAnalogMatch));
+            }
+        }
+    }
+    lastAnalogMatch = currentMatch;
+}
+
+void handleRotary() {
+    long newPos = myEnc.read();
+    int delta = (newPos - oldPosition) / 4;
+    if (delta != 0) { 
+        pendingRotaryPulses += delta;
+        oldPosition += delta * 4;
+    }
+    
+    bool btnState = digitalRead(PIN_ENCODER_BTN);
+    if (btnState != lastEncoderBtnState) encoderBtnDebounceTime = millis();
+    
+    if ((millis() - encoderBtnDebounceTime) > 50) {
+        if (btnState != encoderBtnActive) {
+            encoderBtnActive = btnState;
+            if (encoderBtnActive == LOW) {
+                triggerOutput(config.rotary[2].action.payload, config.rotary[2].action.repeatable, true, "Rotary BTN");
+            } else {
+                if (debouncedAnalogMatch == -1 && pendingRotaryPulses == 0) {
+                    outputIsActive = false;
+                    releaseOutput();
+                }
+            }
+        } else if (encoderBtnActive == LOW) {
+            if (config.rotary[2].action.repeatable) {
+                triggerOutput(config.rotary[2].action.payload, true, true, "Rotary BTN");
+            }
+        }
+    }
+    lastEncoderBtnState = btnState;
+}
 
 void setup() {
     Serial.begin(115200);
     
-    // Init Kenwood Remote Pin (Tri-state/Floating initially)
     pinMode(PIN_REMOTE, INPUT);
+    pinMode(PIN_DIGIPOT_CS, OUTPUT);
+    digitalWrite(PIN_DIGIPOT_CS, HIGH); // Disable digipot initially
     
-    // Init Rotary Encoder
+    SPI.begin();
+    
     oldPosition = myEnc.read();
     pinMode(PIN_ENCODER_BTN, INPUT_PULLUP);
-    
-    // Init Analog
     pinMode(PIN_ANALOG, INPUT_PULLUP);
     
     loadConfig();
     
-    TXLED0;
-    RXLED0;
+    TXLED0; RXLED0;
     
     delay(2000);
-    Serial.println("Universal Steering Wheel Bridge (NEC Protocol) initialized.");
-    Serial.println("Type 'help' for configuration commands.");
+    Serial.println("Universal Steering Wheel Bridge V2 initialized.");
 }
 
 void loop() {
@@ -383,18 +516,57 @@ void loop() {
     handleRotary();
     handleSerialUI();
     
-    // Output Rotary Pulses
-    // We send them as non-repeated discrete commands, spaced out by the minimum delay (110ms)
-    // so the radio doesn't drop them.
-    if (pendingRotaryPulses != 0 && !outputIsActive && (millis() - lastRepeatTime > 110)) {
-        if (pendingRotaryPulses > 0) {
-            triggerOutput(config.rotary[0].kenwoodCode, false, false, "Rotary CW");
-            pendingRotaryPulses--;
+    if (pendingRotaryPulses != 0 && debouncedAnalogMatch == -1 && !encoderBtnActive) {
+        unsigned long now = millis();
+        uint32_t payload = (pendingRotaryPulses > 0) ? config.rotary[0].action.payload : config.rotary[1].action.payload;
+        bool repeatable = (pendingRotaryPulses > 0) ? config.rotary[0].action.repeatable : config.rotary[1].action.repeatable;
+        String dirName = (pendingRotaryPulses > 0) ? "Rotary CW" : "Rotary CCW";
+
+        if (!outputIsActive || currentRepeatPayload != payload || (now - lastRepeatTime > 150)) {
+            if (now - lastRepeatTime >= 110) {
+                lastRepeatTime = millis();
+                
+                if (config.verbosity >= 1) {
+                    Serial.print("["); Serial.print(dirName); Serial.print("] Action -> ");
+                    if (config.outputMode == MODE_KENWOOD_NEC) { Serial.print("NEC 0x"); Serial.println(payload, HEX); }
+                    else { Serial.print("Pioneer "); Serial.print(payload); Serial.println(" Ohms"); }
+                }
+                
+                if (!testMode) sendFullCommand(payload);
+                
+                outputIsActive = true;
+                currentRepeatPayload = payload;
+                lastCommandWasFull = true;
+                
+                if (pendingRotaryPulses > 0) pendingRotaryPulses--;
+                else pendingRotaryPulses++;
+            }
         } else {
-            triggerOutput(config.rotary[1].kenwoodCode, false, false, "Rotary CCW");
-            pendingRotaryPulses++;
+            if (repeatable) {
+                unsigned long requiredGap = lastCommandWasFull ? 108 : 40;
+                if (now - lastRepeatTime >= requiredGap) {
+                    lastRepeatTime = millis();
+                    if (!testMode) sendRepeatCommand(payload);
+                    lastCommandWasFull = false;
+                    
+                    if (pendingRotaryPulses > 0) pendingRotaryPulses--;
+                    else pendingRotaryPulses++;
+                }
+            } else {
+                if (now - lastRepeatTime >= 110) {
+                    lastRepeatTime = millis();
+                    if (!testMode) sendFullCommand(payload);
+                    lastCommandWasFull = true;
+                    
+                    if (pendingRotaryPulses > 0) pendingRotaryPulses--;
+                    else pendingRotaryPulses++;
+                }
+            }
         }
-        // Force output to inactive so we don't hold it, allowing the next pulse in 110ms
-        outputIsActive = false; 
+        
+        if (pendingRotaryPulses == 0) {
+            outputIsActive = false;
+            releaseOutput();
+        }
     }
 }

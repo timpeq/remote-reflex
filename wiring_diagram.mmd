@@ -1,16 +1,37 @@
-graph TD
+graph LR
     subgraph Arduino Pro Micro
-        REMOTE[Pin 10 / Digital]
-        VCC[5V]
+        REMOTE[Pin 9 / Digital]
+        VCC[VCC Pin]
         GND[GND]
-        A0[Pin A0 / Analog]
+        A1[Pin A1 / Analog]
         ENC_A[Pin 2 / Int0]
         ENC_B[Pin 3 / Int1]
         ENC_BTN[Pin 4 / Digital]
+        CS[Pin 10 / CS]
+        MOSI[Pin 16 / MOSI]
+        SCK[Pin 15 / SCK]
+    end
+
+    subgraph Power
+        EXT_5V[External 5V Adapter]
+        DIODE[1N5817 Schottky Diode]
     end
 
     subgraph External Circuit
-        R_PULLUP[2.2kΩ to 4.7kΩ Resistor]
+        R_PULLUP[2.7kΩ Pull-up Resistor]
+    end
+
+    subgraph Pioneer/Sony Radio
+        PION_WIPER["W/R Ring (Tip)"]
+        PION_GND["W/R Ring (Sleeve)"]
+    end
+
+    subgraph MCP4151 Digipot
+        DP_CS[CS Pin 1]
+        DP_SCK[SCK Pin 2]
+        DP_SDI[SDI Pin 3]
+        DP_B[Terminal B / Pin 5]
+        DP_W[Wiper / Pin 6]
     end
 
     subgraph EC11 Rotary Encoder
@@ -21,9 +42,9 @@ graph TD
         RE_SW2[Switch 2 / GND]
     end
 
-    subgraph 2008 Grand Prix
-        SWC_SIG[Steering Wheel Signal Wire]
-        SWC_GND[Steering Wheel Ground Wire]
+    subgraph Steering Wheel
+        SWC_SIG[Signal Wire]
+        SWC_GND[Ground Wire]
     end
 
     subgraph Kenwood Radio
@@ -31,14 +52,27 @@ graph TD
         KGND[Radio Ground]
     end
 
-    %% Remote Connection
+    %% Power Connections
+    EXT_5V -->|Positive 5V| DIODE
+    DIODE -->|Blocks USB Backfeed| VCC
+    EXT_5V -.-|Ground| GND
+
+    %% Kenwood Remote Connection
     REMOTE -->|Open-Drain NEC Signal| KEN_REMOTE
     KGND -.-|Shared Ground| GND
 
+    %% Pioneer Digipot Connections
+    CS -->|Chip Select| DP_CS
+    SCK -->|Clock| DP_SCK
+    MOSI -->|Data In| DP_SDI
+    DP_B -.-|Shared Ground| GND
+    DP_W -->|Variable Resistance| PION_WIPER
+    PION_GND -.-|Shared Ground| GND
+
     %% Steering Wheel Connections
     VCC -->|Pull-up| R_PULLUP
-    R_PULLUP -->|Voltage Divider| A0
-    SWC_SIG -->|Signal In| A0
+    R_PULLUP -->|Voltage Divider| A1
+    SWC_SIG -->|Signal In| A1
     SWC_GND -->|Ground Return| GND
 
     %% Rotary Encoder Connections

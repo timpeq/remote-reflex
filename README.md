@@ -27,6 +27,8 @@ Remote Reflex is a universal steering wheel control bridge built for the Arduino
 | Encoder Button | `4` | Digital Input (Internal Pull-up) |
 | Steering Wheel | `A1` | Analog Input (Internal Pull-up enabled) |
 
+See the [WIRING_DIAGRAM.md](./WIRING_DIAGRAM.md)
+
 ## Dependencies & Environment Setup
 
 This project uses [Nix](https://nixos.org/) for a fully reproducible development environment, wrapping `arduino-cli` and all necessary dependencies.
@@ -42,6 +44,23 @@ This project uses [Nix](https://nixos.org/) for a fully reproducible development
    ```bash
    make setup
    ```
+
+### Troubleshooting: `bwrap: setting up uid map: Permission denied`
+
+If you encounter this error during `make setup`, it means your Linux distribution (likely Ubuntu 23.10+ or Debian) restricts unprivileged user namespaces by default. Nix relies on `bubblewrap` (bwrap) to run the pre-compiled AVR toolchains downloaded by `arduino-cli`.
+
+You can temporarily allow unprivileged user namespaces by running this command in a new terminal window (outside the Nix shell):
+
+**For Ubuntu 23.10 / 24.04+:**
+```bash
+sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+```
+
+**For Debian / Older Ubuntu:**
+```bash
+sudo sysctl -w kernel.unprivileged_userns_clone=1
+```
+*(After doing this, run `make setup` again).*
 
 ## Building and Deploying
 

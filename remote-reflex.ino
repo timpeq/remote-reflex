@@ -67,7 +67,7 @@ Encoder myEnc(PIN_ENCODER_A, PIN_ENCODER_B);
 // Global State
 long oldPosition = 0;
 bool lastEncoderBtnState = HIGH;
-bool encoderBtnActive = false;
+bool debouncedEncoderBtnState = HIGH;
 unsigned long encoderBtnDebounceTime = 0;
 
 int lastAnalogMatch = -1;
@@ -471,9 +471,9 @@ void handleRotary() {
     if (btnState != lastEncoderBtnState) encoderBtnDebounceTime = millis();
     
     if ((millis() - encoderBtnDebounceTime) > 50) {
-        if (btnState != encoderBtnActive) {
-            encoderBtnActive = btnState;
-            if (encoderBtnActive == LOW) {
+        if (btnState != debouncedEncoderBtnState) {
+            debouncedEncoderBtnState = btnState;
+            if (debouncedEncoderBtnState == LOW) {
                 triggerOutput(config.rotary[2].action.payload, config.rotary[2].action.repeatable, true, "Rotary BTN");
             } else {
                 if (debouncedAnalogMatch == -1 && pendingRotaryPulses == 0) {
@@ -481,7 +481,7 @@ void handleRotary() {
                     releaseOutput();
                 }
             }
-        } else if (encoderBtnActive == LOW) {
+        } else if (debouncedEncoderBtnState == LOW) {
             if (config.rotary[2].action.repeatable) {
                 triggerOutput(config.rotary[2].action.payload, true, true, "Rotary BTN");
             }
@@ -516,7 +516,7 @@ void loop() {
     handleRotary();
     handleSerialUI();
     
-    if (pendingRotaryPulses != 0 && debouncedAnalogMatch == -1 && !encoderBtnActive) {
+    if (pendingRotaryPulses != 0 && debouncedAnalogMatch == -1 && debouncedEncoderBtnState == HIGH) {
         unsigned long now = millis();
         uint32_t payload = (pendingRotaryPulses > 0) ? config.rotary[0].action.payload : config.rotary[1].action.payload;
         bool repeatable = (pendingRotaryPulses > 0) ? config.rotary[0].action.repeatable : config.rotary[1].action.repeatable;
@@ -543,7 +543,10 @@ void loop() {
             }
         } else {
             if (repeatable) {
-                unsigned long requiredGap = lastCommandWasFull ? 108 : 40;
+                unsigned long requiredGap = 108; // Default for NEC
+                if (config.outputMode == MODE_PIONEER_DIGIPOT) {
+                    requiredGap = lastCommandWasFull ? 108 : 40;
+                }
                 if (now - lastRepeatTime >= requiredGap) {
                     lastRepeatTime = millis();
                     if (!testMode) sendRepeatCommand(payload);

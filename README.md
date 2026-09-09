@@ -108,9 +108,39 @@ Because steering wheel resistance ladders vary, the firmware includes a live ser
 
 ---
 
-## Roadmap / TODO
+## Roadmap
 
-- [ ] **CAN Bus Integration:** Add an external MCP2515 CAN transceiver via SPI to support modern vehicles that broadcast steering wheel inputs over the CAN bus instead of a resistive ladder. The new `generic payload` architecture makes adding a `MODE_CAN_BUS` output/input very straightforward.
-- [ ] **Expanded Preset Library:** Build out a larger dictionary of car models (Honda, Subaru, Toyota) and radio targets. The ATmega32U4 has plenty of unused Flash memory, so these presets can be baked directly into the firmware using `PROGMEM` arrays without requiring an external SD card.
-- [ ] **Serial Output Mode:** Add a generic Serial output mode to interface with custom CarPCs, Raspberry Pis, or Android Head Units that accept ASCII commands over USB.
-- [ ] **USB HID Emulation:** Emulate a USB keyboard to send native multimedia keys (Volume, Play/Pause, Next) directly to a connected tablet, PC, or Android Head Unit. *(Note: The current Arduino Pro Micro / ATmega32U4 features native hardware USB support, making it **perfect** for this. There is no need to switch to an ESP32, as we can simply drop in the Arduino `HID-Project` library to act as a native keyboard!)*
+See [ROADMAP.md](./ROADMAP.md) for future plans, including CAN Bus integration, USB HID emulation, and the transition to an ESP32 modular architecture.
+
+## License
+
+Remote Reflex is released under the [MIT License](LICENSE).
+
+### Third-party notices
+
+| Component | Author | License |
+| :--- | :--- | :--- |
+| [Encoder](https://github.com/PaulStoffregen/Encoder) | Paul Stoffregen / PJRC | MIT |
+| Arduino AVR core, `EEPROM`, `SPI` | Arduino | LGPL-2.1 |
+| [arduino-cli](https://github.com/arduino/arduino-cli) | Arduino | GPL-3.0 (build tool only, not linked) |
+
+The Arduino AVR core is LGPL-2.1 and is statically linked into the compiled
+sketch. If you hand someone a prebuilt `.hex` on its own, pair it with a link to
+the source at that revision. Distributing this repository as source satisfies the
+requirement on its own.
+
+NEC is an infrared remote control protocol; Kenwood, Pioneer and Sony are
+trademarks of their respective owners. Remote Reflex is an independent project
+with no affiliation to any of them, and the command mappings it ships were
+determined by observation of hardware the author owns.
+
+### Credits
+
+- **Paul Stoffregen** for the `Encoder` library, which is why the quadrature
+  decoding does not drop pulses
+- **Ken Shirriff** and the wider IR reverse-engineering community, whose published
+  NEC protocol timings this implementation is built on
+- The car audio forum posters who documented resistor ladder values for factory
+  steering wheel controls years before I needed them
+
+Development was AI-assisted, primarily with Google Antigravity.
